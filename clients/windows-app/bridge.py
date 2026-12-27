@@ -722,18 +722,32 @@ def check_catalog(provider, key, *, model=None, base_url=None):
             scheme = urlsplit(catalog_url).scheme or "https"
             system_proxy = _system_proxy_url(scheme)
             if system_proxy:
-                attempts.append(dict(trust_env=False, proxy=system_proxy))
+                attempts.append(("系统代理", dict(trust_env=False, proxy=system_proxy)))
             env_proxy = _env_proxy_url(scheme)
-            if env_proxy:
-                attempts.append(dict(trust_env=False, proxy=env_proxy))
-            attempts.append(dict(trust_env=False))
-            for index, kwargs in enumerate(attempts):
+            if env_proxy and env_proxy != system_proxy:
+                attempts.append(("环境代理", dict(trust_env=False, proxy=env_proxy)))
+            attempts.append(("直连", dict(trust_env=False)))
+            # A proxy can be listening yet fail the TLS handshake to the
+            # gateway (bad upstream node) while direct works, so
+            # connection-layer failures also move to the next route.
+            route_errors = []
+            for route_label, kwargs in attempts:
                 try:
                     resp = fetch(**kwargs)
                     break
-                except (httpx.InvalidURL, httpx.ProxyError, ImportError):
-                    if index == len(attempts) - 1:
-                        raise
+                except (
+                    httpx.InvalidURL,
+                    httpx.ProxyError,
+                    httpx.ConnectError,
+                    httpx.ConnectTimeout,
+                    ImportError,
+                ) as exc:
+                    route_errors.append(f"{route_label}: {_catalog_error_detail(exc, key)}")
+            if resp is None:
+                raise Failure(
+                    f"{label} 模型列表请求未完成（{'；'.join(route_errors)}），"
+                    "请检查网络连接和接口地址。"
+                )
         status = resp.status_code
         if status != 200:
             code = ""

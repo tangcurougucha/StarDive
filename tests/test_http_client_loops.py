@@ -501,3 +501,79 @@ def test_system_proxy_preferred_over_broken_env_proxy(monkeypatch):
             await aclose_all()
 
     asyncio.run(check())
+
+
+def test_connect_error_on_proxy_route_falls_back_to_direct_and_remembers(monkeypatch):
+    # A listening proxy whose upstream cannot complete TLS to the gateway
+    # raises ConnectError/ConnectTimeout; direct works. The request must
+    # move to the next route and later calls must start there.
+    real = httpx.AsyncClient
+    attempts = []
+
+    def make(**kwargs):
+        proxy = kwargs.get("proxy")
+        attempts.append(proxy)
+        kwargs.pop("proxy", None)
+
+        def handler(request):
+            if proxy:
+                raise httpx.ConnectError("SSL handshake EOF", request=request)
+            return httpx.Response(200, json={"ok": True})
+
+        return real(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(_http, "_system_proxies", lambda: {"https": "127.0.0.1:7897"})
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(httpx, "AsyncClient", make)
+
+    async def check():
+        target = "https://api.example.invalid/v1"
+        try:
+            pooled = client(target)
+            response = await pooled.post(target + "/chat", json={})
+            assert response.status_code == 200
+            assert attempts == ["http://127.0.0.1:7897", None]
+            # Remembered: the next call goes straight to the working route.
+            response = await pooled.post(target + "/chat", json={})
+            assert response.status_code == 200
+            assert attempts == ["http://127.0.0.1:7897", None]
+        finally:
+            await aclose_all()
+
+    asyncio.run(check())
+
+
+def test_all_routes_failing_reports_each_route_reason(monkeypatch):
+    real = httpx.AsyncClient
+
+    def make(**kwargs):
+        proxy = kwargs.get("proxy")
+        kwargs.pop("proxy", None)
+
+        def handler(request):
+            if proxy:
+                raise httpx.ConnectTimeout("handshake timed out", request=request)
+            raise httpx.ConnectError("connection refused", request=request)
+
+        return real(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(_http, "_system_proxies", lambda: {"https": "127.0.0.1:7897"})
+    for name in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(httpx, "AsyncClient", make)
+
+    async def check():
+        target = "https://api.example.invalid/v1"
+        try:
+            with pytest.raises(ProviderError) as failure:
+                await client(target).post(target + "/chat", json={})
+            text = str(failure.value)
+            assert "system proxy" in text and "ConnectTimeout" in text
+            assert "direct" in text and "ConnectError" in text
+            # Network failure stays in the chain for retry classification.
+            assert isinstance(failure.value.__cause__, httpx.ConnectError)
+        finally:
+            await aclose_all()
+
+    asyncio.run(check())

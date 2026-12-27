@@ -269,74 +269,163 @@ def _client_config_error_detail(exc: Exception) -> str:
 _CLIENT_CONFIG_ERRORS = (ValueError, httpx.InvalidURL, ImportError)
 
 
+# Connection-layer failures that justify trying the next route: the request
+# never reached the gateway, so replaying it on another route is safe. A
+# proxy can be listening and still fail here (e.g. its upstream node cannot
+# complete TLS to the gateway) while a direct connection works.
+_ROUTE_ERRORS = (httpx.ConnectError, httpx.ProxyError, httpx.ConnectTimeout)
+
+
 class _PooledClient:
-    """Share a client until the proxy settings change. Let existing requests finish on the old client."""
+    """Share clients per route until proxy settings change.
+
+    Routes, in order: OS system proxy, environment proxy, direct. A
+    connection-layer failure on one route retries the request on the next
+    route and remembers the route that worked, so a broken proxy route
+    costs one failed attempt, not every model call. Existing requests
+    finish on the client they started with.
+    """
 
     def __init__(self, base_url: str):
         self.trust_env = not _is_loopback(httpx.URL(base_url).host)
         self.scheme = httpx.URL(base_url).scheme or "https"
         self.timeout = timeout_for(base_url)
         self._pool: _Pool | None = None
+        self._pools: dict[tuple[str, str | None], _Pool] = {}
+        self._preferred: tuple[str, str | None] | None = None
+        self._fingerprint: int | None = None
+        self._retired: list[_Pool] = []
+
+    def _routes(self) -> list[tuple[str, str | None]]:
+        if not self.trust_env:
+            return [("direct", None)]
+        routes: list[tuple[str, str | None]] = []
+        system_proxy = _system_proxy_url(self.scheme)
+        if system_proxy:
+            routes.append(("system proxy", system_proxy))
+        env_proxy = _env_proxy_url(self.scheme)
+        if env_proxy and env_proxy != system_proxy:
+            routes.append(("env proxy", env_proxy))
+        routes.append(("direct", None))
+        if self._preferred in routes:
+            routes.remove(self._preferred)
+            routes.insert(0, self._preferred)
+        return routes
+
+    def _sync_fingerprint(self) -> int | None:
+        route = _proxy_fingerprint() if self.trust_env else None
+        if route != self._fingerprint:
+            # Proxy settings changed: retire idle pools, forget the
+            # remembered route, and re-probe from the top.
+            for pool in self._pools.values():
+                if not pool.users and not pool.http.is_closed:
+                    _retire(pool.http)
+                elif pool.users:
+                    # In-flight requests finish on the old client; it is
+                    # retired when its last user leaves.
+                    self._retired.append(pool)
+            self._pools.clear()
+            self._preferred = None
+            self._fingerprint = route
+        return route
+
+    def _make_client_for(self, route_key: tuple[str, str | None]) -> httpx.AsyncClient:
+        _label, proxy = route_key
+        kwargs: dict[str, Any] = {
+            "timeout": self.timeout,
+            "headers": {"user-agent": USER_AGENT},
+            "trust_env": False,
+        }
+        if proxy:
+            kwargs["proxy"] = proxy
+        return httpx.AsyncClient(**kwargs)
 
     def _make_client(self) -> tuple[httpx.AsyncClient, int | None]:
-        route = _proxy_fingerprint() if self.trust_env else None
-        headers = {"user-agent": USER_AGENT}
+        route = self._sync_fingerprint()
         errors: list[str] = []
-        if self.trust_env:
-            # Prefer the OS system proxy: on Windows the environment proxy
-            # variables can be broken while the registry proxy (Clash etc.)
-            # is the working route to overseas gateways. Direct fallback
-            # would bypass that working proxy, so it comes last.
-            system_proxy = _system_proxy_url(self.scheme)
-            if system_proxy:
-                try:
-                    http = httpx.AsyncClient(
-                        timeout=self.timeout, headers=headers, trust_env=False, proxy=system_proxy
-                    )
-                    return http, route
-                except _CLIENT_CONFIG_ERRORS as exc:
-                    errors.append(f"system proxy: {_client_config_error_detail(exc)}")
-            env_proxy = _env_proxy_url(self.scheme)
-            if env_proxy:
-                try:
-                    http = httpx.AsyncClient(
-                        timeout=self.timeout, headers=headers, trust_env=False, proxy=env_proxy
-                    )
-                    return http, route
-                except _CLIENT_CONFIG_ERRORS as exc:
-                    errors.append(f"env proxy: {_client_config_error_detail(exc)}")
-        try:
-            http = httpx.AsyncClient(timeout=self.timeout, headers=headers, trust_env=False)
-        except _CLIENT_CONFIG_ERRORS as direct_exc:
-            errors.append(f"direct: {_client_config_error_detail(direct_exc)}")
-            raise ProviderError(
-                "Invalid HTTP client configuration (" + "; ".join(errors) + ")"
-            ) from None
-        if errors:
-            # Every proxy route was broken: stay direct and stop retrying
-            # the bad proxy configuration on every later request.
-            self.trust_env = False
-            return http, None
-        return http, route
+        for route_key in self._routes():
+            try:
+                return self._make_client_for(route_key), route
+            except _CLIENT_CONFIG_ERRORS as exc:
+                errors.append(f"{route_key[0]}: {_client_config_error_detail(exc)}")
+        raise ProviderError(
+            "Invalid HTTP client configuration (" + "; ".join(errors) + ")"
+        ) from None
 
     @asynccontextmanager
-    async def _borrow(self) -> AsyncIterator[httpx.AsyncClient]:
-        route = _proxy_fingerprint() if self.trust_env else None
-        old = self._pool
-        if old is None or old.route != route or old.http.is_closed:
-            http, route = self._make_client()
-            self._pool = pool = _Pool(http, route)
-        else:
-            pool = old
+    async def _borrow(
+        self, route_key: tuple[str, str | None] | None = None
+    ) -> AsyncIterator[httpx.AsyncClient]:
+        route = self._sync_fingerprint()
+        if route_key is None:
+            route_key = self._routes()[0]
+        pool = self._pools.get(route_key)
+        if pool is None or pool.http.is_closed:
+            http = self._make_client_for(route_key)
+            pool = _Pool(http, route)
+            self._pools[route_key] = pool
+        self._pool = pool
         pool.users += 1
         try:
-            if old is not None and old is not pool and not old.users:
-                _retire(old.http)
             yield pool.http
         finally:
             pool.users -= 1
-            if pool is not self._pool and not pool.users and not pool.http.is_closed:
-                _retire(pool.http)
+            if not pool.users and not pool.http.is_closed:
+                if pool in self._retired:
+                    self._retired.remove(pool)
+                    _retire(pool.http)
+                elif self._pools.get(route_key) is not pool:
+                    _retire(pool.http)
+
+    def _drop_pool(self, route_key: tuple[str, str | None], pool: _Pool | None) -> None:
+        if pool is not None and self._pools.get(route_key) is pool:
+            del self._pools[route_key]
+        if self._pool is pool:
+            self._pool = None
+
+    def _all_routes_failed(
+        self, errors: list[str], config_errors: int, last_exc: BaseException | None
+    ) -> ProviderError:
+        if config_errors == len(errors):
+            return ProviderError(
+                "Invalid HTTP client configuration (" + "; ".join(errors) + ")"
+            )
+        error = ProviderError(
+            "Connection failed on all routes (" + "; ".join(errors) + ")"
+        )
+        if last_exc is not None:
+            # Keep the network failure in the chain so retry/next-step
+            # classification still sees it.
+            error.__cause__ = last_exc
+        return error
+
+    async def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        errors: list[str] = []
+        config_errors = 0
+        last_exc: BaseException | None = None
+        for route_key in self._routes():
+            try:
+                async with self._borrow(route_key) as c:
+                    response = await getattr(c, method)(url, **kwargs)
+            except _CLIENT_CONFIG_ERRORS as exc:
+                config_errors += 1
+                last_exc = exc
+                errors.append(f"{route_key[0]}: {_client_config_error_detail(exc)}")
+                continue
+            except _ROUTE_ERRORS as exc:
+                last_exc = exc
+                errors.append(f"{route_key[0]}: {_client_config_error_detail(exc)}")
+                continue
+            if errors:
+                self._preferred = route_key
+                if route_key == ("direct", None) and config_errors == len(errors):
+                    # Every proxy route was unconstructable: stay direct
+                    # and stop retrying the bad proxy configuration.
+                    self.trust_env = False
+                    self._fingerprint = None
+                    self._preferred = route_key
+            return response
+        raise self._all_routes_failed(errors, config_errors, last_exc)
 
     async def prepare(self) -> None:
         """Build the TLS/proxy configuration without opening a connection."""
@@ -344,45 +433,76 @@ class _PooledClient:
             pass
 
     async def get(self, url: str, **kwargs: Any) -> httpx.Response:
-        async with self._borrow() as c:
-            return await c.get(url, **kwargs)
+        return await self._request("get", url, **kwargs)
 
     async def post(self, url: str, **kwargs: Any) -> httpx.Response:
-        async with self._borrow() as c:
-            return await c.post(url, **kwargs)
+        return await self._request("post", url, **kwargs)
 
     @asynccontextmanager
     async def stream(self, method: str, url: str, **kwargs: Any) -> AsyncIterator[httpx.Response]:
-        # Keep the lease through the last event, including cancellation.
-        async with self._borrow() as c:
-            owner = self._pool
-            response = None
+        # Route fallback only until a response exists: once events may have
+        # been consumed, replaying on another route could duplicate work.
+        errors: list[str] = []
+        config_errors = 0
+        last_exc: BaseException | None = None
+        for route_key in self._routes():
+            borrow_cm = self._borrow(route_key)
+            try:
+                c = await borrow_cm.__aenter__()
+            except _CLIENT_CONFIG_ERRORS as exc:
+                config_errors += 1
+                last_exc = exc
+                errors.append(f"{route_key[0]}: {_client_config_error_detail(exc)}")
+                continue
+            owner = self._pools.get(route_key)
+            stream_cm = c.stream(method, url, **kwargs)
+            try:
+                response = await stream_cm.__aenter__()
+            except _ROUTE_ERRORS as exc:
+                await borrow_cm.__aexit__(None, None, None)
+                last_exc = exc
+                errors.append(f"{route_key[0]}: {_client_config_error_detail(exc)}")
+                continue
+            except BaseException:
+                await borrow_cm.__aexit__(None, None, None)
+                raise
+            if errors:
+                self._preferred = route_key
+                if route_key == ("direct", None) and config_errors == len(errors):
+                    self.trust_env = False
+                    self._fingerprint = None
+                    self._preferred = route_key
             cancelled = None
             try:
-                async with c.stream(method, url, **kwargs) as response:
-                    try:
-                        yield response
-                    except asyncio.CancelledError as exc:
-                        if owner is self._pool and response.extensions.get(_READ_CANCELLED):
-                            self._pool = None
-                        cancelled = exc
-                        raise
+                yield response
             except asyncio.CancelledError as exc:
-                # An ordinary cancellation propagated after a successful close.
-                if response is None or exc is cancelled:
-                    raise
-                # An interrupted close can leave an unfinished request in the pool.
-                # Never drop a replacement pool or interrupt another active request.
-                if owner is self._pool:
-                    self._pool = None
-                if cancelled is not None:
-                    raise cancelled from None
+                if response.extensions.get(_READ_CANCELLED):
+                    self._drop_pool(route_key, owner)
+                cancelled = exc
                 raise
+            finally:
+                try:
+                    await stream_cm.__aexit__(None, None, None)
+                except asyncio.CancelledError:
+                    # An interrupted close can leave an unfinished request
+                    # in the pool; never drop a replacement pool. The
+                    # borrow lease is still released below so pool cleanup
+                    # (aclose_all) is not blocked by a phantom user.
+                    self._drop_pool(route_key, owner)
+                    if cancelled is None:
+                        raise
+                finally:
+                    await borrow_cm.__aexit__(None, None, None)
+            return
+        raise self._all_routes_failed(errors, config_errors, last_exc)
 
     async def aclose(self) -> None:
-        pool, self._pool = self._pool, None
-        if pool and not pool.users:
-            await pool.http.aclose()
+        pools = list(self._pools.values())
+        self._pools.clear()
+        self._pool = None
+        for pool in pools:
+            if not pool.users:
+                await pool.http.aclose()
 
 
 _clients: dict[str, tuple[asyncio.AbstractEventLoop, _PooledClient]] = {}
