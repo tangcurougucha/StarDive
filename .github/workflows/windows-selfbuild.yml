@@ -1,0 +1,83 @@
+name: Windows selfbuild (open-source edition)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Rust stable MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Tool versions
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pwsh --version
+          python --version
+          rustc --version
+          cargo --version
+
+      - name: Install NSIS
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install nsis -y --no-progress
+          if ($LASTEXITCODE) { throw "choco install nsis failed: $LASTEXITCODE" }
+          $nsis = 'C:\Program Files (x86)\NSIS'
+          if (-not (Test-Path "$nsis\makensis.exe")) { $nsis = 'C:\Program Files\NSIS' }
+          if (-not (Test-Path "$nsis\makensis.exe")) { throw "makensis.exe not found after NSIS install" }
+          $nsis | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & "$nsis\makensis.exe" /VERSION
+
+      - name: Build portable bundle (selfbuild edition, unsigned)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Do NOT set STARDIVE_EDITION=official: default is the open-source
+          # selfbuild edition (own key / local model, no forced login).
+          Remove-Item Env:STARDIVE_EDITION -ErrorAction SilentlyContinue
+          & ./clients/windows-app/build.ps1 -Output dist/StarDive-Windows -HostPython python
+          if ($LASTEXITCODE) { throw "build.ps1 failed: $LASTEXITCODE" }
+          Get-ChildItem dist/StarDive-Windows | Format-Table Name, Length
+
+      - name: Offline checks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "dist/StarDive-Windows/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/offline.py
+          if ($LASTEXITCODE) { throw "offline.py failed: $LASTEXITCODE" }
+
+      - name: Package NSIS installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & ./windows-ui/package.ps1 -CaptionStage dist/StarDive-Windows -CaptionOutput 'dist/StarDive-Setup.exe' -CaptionVersion '0.0.26'
+          if ($LASTEXITCODE) { throw "package.ps1 failed: $LASTEXITCODE" }
+          Get-Item dist/StarDive-Setup.exe | Format-List Name, Length
+          Get-Content dist/StarDive-Setup.exe.sha256
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StarDive-Setup-0.0.26-selfbuild
+          path: |
+            dist/StarDive-Setup.exe
+            dist/StarDive-Setup.exe.sha256
+          if-no-files-found: error
