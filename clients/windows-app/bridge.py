@@ -566,13 +566,30 @@ def _catalog_url(provider, custom_base_url=None):
 
 
 def _catalog_headers(provider, key):
+    # Only advertise encodings the packaged runtime can always decode; a zstd
+    # response from a gateway otherwise fails after an otherwise-good request.
+    base = {"Accept": "application/json", "Accept-Encoding": "gzip, deflate"}
     if not key:
-        return {"Accept": "application/json"}
+        return base
     if provider == "anthropic":
-        return {"x-api-key": key, "anthropic-version": "2023-06-01", "Accept": "application/json"}
+        return {"x-api-key": key, "anthropic-version": "2023-06-01", **base}
     if provider == "gemini":
-        return {"x-goog-api-key": key, "Accept": "application/json"}
-    return {"Authorization": "Bearer " + key, "Accept": "application/json"}
+        return {"x-goog-api-key": key, **base}
+    return {"Authorization": "Bearer " + key, **base}
+
+
+def _catalog_error_detail(exc, key):
+    """Real exception text for the UI, with secrets stripped.
+
+    The API key and any proxy URL userinfo must never reach the settings page;
+    the proxy host itself is kept so a broken proxy config stays diagnosable.
+    """
+    detail = f"{type(exc).__name__}: {exc}"
+    if key:
+        detail = detail.replace(key, "***")
+    detail = re.sub(r"(?i)(bearer\s+)[!-~]+", r"\1***", detail)
+    detail = re.sub(r"(://)[^/@\s]+@", r"\1***@", detail)
+    return detail.strip()
 
 
 def _parse_catalog_ids(provider, payload):
@@ -602,7 +619,7 @@ def _parse_catalog_ids(provider, payload):
 
 
 def check_catalog(provider, key, *, model=None, base_url=None):
-    """One explicit metadata request. Never expose raw headers, body or errors."""
+    """One explicit metadata request. Surface the real error, never the key."""
     import httpx
 
     label, default_spec, _ = DIRECT[provider]
@@ -618,9 +635,24 @@ def check_catalog(provider, key, *, model=None, base_url=None):
         raise Failure(f"请先填写 {label} 的接口地址。")
     target_model = (model or "").strip() or default_spec.split(":", 1)[1]
     is_loopback = _is_loopback(urlsplit(catalog_url).hostname)
+    headers = _catalog_headers(provider, key)
+
+    def fetch(trust_env):
+        with httpx.Client(trust_env=trust_env, follow_redirects=False, timeout=12) as client:
+            return client.get(catalog_url, headers=headers)
+
     try:
-        with httpx.Client(trust_env=not is_loopback, follow_redirects=False, timeout=12) as client:
-            resp = client.get(catalog_url, headers=_catalog_headers(provider, key))
+        try:
+            resp = fetch(trust_env=not is_loopback)
+        except (httpx.InvalidURL, httpx.ProxyError, ImportError):
+            # A broken environment proxy (composite proxy string, socks proxy
+            # without socksio in the packaged runtime, ...) must not make
+            # verification impossible: retry once direct. httpx.InvalidURL is
+            # not an HTTPError subclass, so it used to escape check_catalog
+            # and surface only as a generic local-operation failure.
+            if is_loopback:
+                raise
+            resp = fetch(trust_env=False)
         status = resp.status_code
         if status != 200:
             code = ""
@@ -633,10 +665,18 @@ def check_catalog(provider, key, *, model=None, base_url=None):
             return dict(status=status, code=code)
         ids = _parse_catalog_ids(provider, resp.json())
         return dict(status=200, visible=(target_model in ids) if target_model else bool(ids), count=len(ids))
-    except httpx.HTTPError:
-        raise Failure(f"{label} 模型列表请求未完成，请检查网络连接和接口地址。") from None
-    except (ValueError, KeyError, TypeError):
-        raise Failure(f"{label} 模型列表格式异常，暂时无法确认模型权限。") from None
+    except httpx.HTTPError as exc:
+        raise Failure(
+            f"{label} 模型列表请求未完成（{_catalog_error_detail(exc, key)}），请检查网络连接和接口地址。"
+        ) from None
+    except (ValueError, KeyError, TypeError) as exc:
+        raise Failure(
+            f"{label} 模型列表格式异常（{_catalog_error_detail(exc, key)}），暂时无法确认模型权限。"
+        ) from None
+    except (httpx.InvalidURL, ImportError, OSError) as exc:
+        raise Failure(
+            f"{label} 模型列表请求未完成（{_catalog_error_detail(exc, key)}），请检查本机运行环境和代理设置。"
+        ) from None
 
 
 def key_settings(req):

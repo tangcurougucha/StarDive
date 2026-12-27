@@ -397,8 +397,60 @@ class AccountTests(unittest.TestCase):
                     {"op": "openai-compatible_verify", "model": "custom-vl", "baseUrl": origin + configured}
                 )
                 confirm.assert_called_once()
-                get.assert_called_once_with(origin + expected, headers={"Accept": "application/json"})
+                get.assert_called_once_with(
+                    origin + expected,
+                    headers={"Accept": "application/json", "Accept-Encoding": "gzip, deflate"},
+                )
                 self.assertTrue(result["visible"])
+
+    def test_check_catalog_broken_env_proxy_falls_back_to_direct(self):
+        import httpx
+
+        seen = []
+
+        def fake_client(**kwargs):
+            if kwargs.get("trust_env"):
+                raise httpx.InvalidURL("Invalid port ':1' in proxy url http://user:pass@127.0.0.1:7890")
+            seen.append(kwargs.get("trust_env"))
+            client = Mock()
+            client.__enter__ = Mock(return_value=client)
+            client.__exit__ = Mock(return_value=False)
+            client.get.return_value = SimpleNamespace(
+                status_code=200, json=lambda: {"data": [{"id": "custom-vl"}]}
+            )
+            return client
+
+        with patch.object(httpx, "Client", side_effect=fake_client):
+            result = bridge.check_catalog(
+                "openai-compatible",
+                "sk-sample-key",
+                model="custom-vl",
+                base_url="https://gateway.example.test/v1",
+            )
+        self.assertEqual(result, dict(status=200, visible=True, count=1))
+        self.assertEqual(seen, [False])
+
+    def test_check_catalog_direct_failure_surfaces_real_error_without_key(self):
+        import httpx
+
+        def fake_client(**kwargs):
+            raise httpx.InvalidURL(
+                "Invalid port ':1' for proxy http://user:pass@127.0.0.1:7890 key=sk-sample-key"
+            )
+
+        with patch.object(httpx, "Client", side_effect=fake_client):
+            with self.assertRaises(bridge.Failure) as caught:
+                bridge.check_catalog(
+                    "openai-compatible",
+                    "sk-sample-key",
+                    model="custom-vl",
+                    base_url="https://gateway.example.test/v1",
+                )
+        message = str(caught.exception)
+        self.assertIn("InvalidURL", message)
+        self.assertIn("Invalid port", message)
+        self.assertNotIn("sk-sample-key", message)
+        self.assertNotIn("user:pass", message)
 
     def cli(self, **reply):
         result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())
