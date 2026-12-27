@@ -578,6 +578,62 @@ def _catalog_headers(provider, key):
     return {"Authorization": "Bearer " + key, **base}
 
 
+def _normalize_proxy_value(raw):
+    """Normalize one OS proxy value to an http(s) proxy URL, or None.
+
+    Windows registry values can be composite ("http=127.0.0.1:7890;
+    https=127.0.0.1:7891"), bare host:port, or a full URL. Socks-only and
+    invalid values are rejected (no socksio in the packaged runtime).
+    Mirrors freefall.providers._http._normalize_proxy_value.
+    """
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not value:
+        return None
+    if ";" in value or re.match(r"(?i)(https?|socks\d?|ftp)=", value):
+        entries = {}
+        for part in value.split(";"):
+            name, sep, entry = part.partition("=")
+            if sep and entry.strip():
+                entries[name.strip().lower()] = entry.strip()
+        for name in ("https", "http", "all"):
+            if name in entries:
+                return _normalize_proxy_value(entries[name])
+        return None
+    if "://" not in value:
+        value = "http://" + value
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    return value
+
+
+def _system_proxies():
+    """Windows registry system proxy, bypassing broken environment proxies."""
+    try:
+        return urllib.request.getproxies_registry() or {}
+    except Exception:
+        return {}
+
+
+def _system_proxy_url(scheme="https"):
+    proxies = _system_proxies()
+    for name in (scheme, "https", "http", "all"):
+        url = _normalize_proxy_value(proxies.get(name))
+        if url:
+            return url
+    return None
+
+
 def _catalog_error_detail(exc, key):
     """Real exception text for the UI, with secrets stripped.
 
@@ -637,22 +693,33 @@ def check_catalog(provider, key, *, model=None, base_url=None):
     is_loopback = _is_loopback(urlsplit(catalog_url).hostname)
     headers = _catalog_headers(provider, key)
 
-    def fetch(trust_env):
-        with httpx.Client(trust_env=trust_env, follow_redirects=False, timeout=12) as client:
+    def fetch(**kwargs):
+        with httpx.Client(follow_redirects=False, timeout=12, **kwargs) as client:
             return client.get(catalog_url, headers=headers)
 
     try:
-        try:
-            resp = fetch(trust_env=not is_loopback)
-        except (httpx.InvalidURL, httpx.ProxyError, ImportError):
-            # A broken environment proxy (composite proxy string, socks proxy
-            # without socksio in the packaged runtime, ...) must not make
-            # verification impossible: retry once direct. httpx.InvalidURL is
-            # not an HTTPError subclass, so it used to escape check_catalog
-            # and surface only as a generic local-operation failure.
-            if is_loopback:
-                raise
+        if is_loopback:
             resp = fetch(trust_env=False)
+        else:
+            # Prefer the Windows system proxy (registry): environment proxy
+            # variables can be broken while the system proxy is the working
+            # route. Then environment proxy, then direct as last resort.
+            # httpx.InvalidURL is not an HTTPError subclass, so it used to
+            # escape check_catalog as a generic local-operation failure.
+            resp = None
+            attempts = []
+            system_proxy = _system_proxy_url(urlsplit(catalog_url).scheme or "https")
+            if system_proxy:
+                attempts.append(dict(trust_env=False, proxy=system_proxy))
+            attempts.append(dict(trust_env=True))
+            attempts.append(dict(trust_env=False))
+            for index, kwargs in enumerate(attempts):
+                try:
+                    resp = fetch(**kwargs)
+                    break
+                except (httpx.InvalidURL, httpx.ProxyError, ImportError):
+                    if index == len(attempts) - 1:
+                        raise
         status = resp.status_code
         if status != 200:
             code = ""
@@ -758,6 +825,22 @@ def task_service(provider, req):
     raise Failure("请重新选择模型服务。")
 
 
+def _problem_detail(message):
+    """Real failure detail for the task record, secrets stripped.
+
+    Strips the "Model call failed (<model>):" wrapper (the model spec can
+    carry a private endpoint id), bearer tokens and proxy userinfo.
+    """
+    detail = message.strip()
+    match = re.match(r"Model call failed \([^)]*\):\s*", detail)
+    if match:
+        detail = detail[match.end():]
+    detail = re.sub(r"(?i)(bearer\s+)[!-~]+", r"\1***", detail)
+    detail = re.sub(r"(://)[^/@\s]+@", r"\1***@", detail)
+    detail = " ".join(detail.split())
+    return detail[:300]
+
+
 def problem(message, provider="raixis"):
     if provider == "ollama":
         return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。"
@@ -785,7 +868,7 @@ def problem(message, provider="raixis"):
             "403": "DeepSeek 拒绝访问（403），请检查账号权限。",
             "404": "DeepSeek 模型或接口不存在（404），请检查模型 ID 和接口地址。",
             "429": "DeepSeek 请求受限（429），请稍后重试。",
-        }.get(status, "DeepSeek 请求未完成，请检查网络、接口地址和模型权限。")
+        }.get(status, f"DeepSeek 请求未完成：{_problem_detail(message)}")
     if provider == "ark":
         if re.search(r"\bArk HTTP 401\b", message):
             return "方舟鉴权失败（401）。请在「模型与语音」验证密钥。"
@@ -793,7 +876,7 @@ def problem(message, provider="raixis"):
             return "方舟请求失败（404）。请在「模型与语音」核对模型或推理接入点 ID、接口地址和账号权限。"
         if re.search(r"\bArk HTTP 403\b", message):
             return "请检查方舟模型或推理接入点是否可用，以及账号的模型权限。"
-        return "方舟请求未完成，请检查网络、接口地址和模型服务。"
+        return f"方舟请求未完成：{_problem_detail(message)}"
     if provider in DIRECT:
         label = DIRECT[provider][0]
         match = re.search(r"\bHTTP (\d{3})\b", message)
@@ -804,7 +887,7 @@ def problem(message, provider="raixis"):
             "403": f"{label} 拒绝访问（403），请检查账号或模型权限。",
             "404": f"{label} 模型或接口不存在（404），请检查模型 ID 和接口地址。",
             "429": f"{label} 请求受限（429），请稍后重试。",
-        }.get(status, f"{label} 请求未完成，请检查网络、接口地址、模型 ID 和权限。")
+        }.get(status, f"{label} 请求未完成：{_problem_detail(message)}")
     if "upstream HTTP 401" in message:
         trace = re.search(r"Raixis HTTP 502 \(upstream HTTP 401\) trace=([0-9a-fA-F]{32})\Z", message)
         detail = f"请向服务方提供追踪号 {trace[1]}" if trace else "请联系服务方检查上游授权。"
@@ -815,7 +898,8 @@ def problem(message, provider="raixis"):
         return "请重新验证锐识登录状态。"
     if "402" in message or "积分" in message:
         return "请检查锐识积分余额。"
-    return "模型请求未完成，请检查网络和服务状态。"
+    detail = _problem_detail(message)
+    return f"模型请求未完成：{detail}" if detail else "模型请求未完成，请检查网络和服务状态。"
 
 
 REFUSAL_DETAILS = {

@@ -452,6 +452,64 @@ class AccountTests(unittest.TestCase):
         self.assertNotIn("sk-sample-key", message)
         self.assertNotIn("user:pass", message)
 
+    def test_normalize_proxy_value_variants(self):
+        normalize = bridge._normalize_proxy_value
+        self.assertEqual(
+            normalize("http=127.0.0.1:7890;https=127.0.0.1:7891"), "http://127.0.0.1:7891"
+        )
+        self.assertEqual(normalize("127.0.0.1:7890"), "http://127.0.0.1:7890")
+        self.assertIsNone(normalize("socks5://127.0.0.1:1080"))
+        self.assertIsNone(normalize("socks=127.0.0.1:1080"))
+        self.assertIsNone(normalize("127.0.0.1:99999"))
+        self.assertIsNone(normalize(""))
+
+    def test_check_catalog_prefers_system_proxy(self):
+        import httpx
+
+        seen = []
+
+        def fake_client(**kwargs):
+            seen.append(kwargs)
+            if kwargs.get("trust_env"):
+                raise httpx.InvalidURL("Invalid port ':1' in proxy url")
+            client = Mock()
+            client.__enter__ = Mock(return_value=client)
+            client.__exit__ = Mock(return_value=False)
+            client.get.return_value = SimpleNamespace(
+                status_code=200, json=lambda: {"data": [{"id": "custom-vl"}]}
+            )
+            return client
+
+        with (
+            patch.object(bridge, "_system_proxies", return_value={"https": "127.0.0.1:7890"}),
+            patch.object(httpx, "Client", side_effect=fake_client),
+        ):
+            result = bridge.check_catalog(
+                "openai-compatible",
+                "sk-sample-key",
+                model="custom-vl",
+                base_url="https://gateway.example.test/v1",
+            )
+        self.assertEqual(result, dict(status=200, visible=True, count=1))
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].get("proxy"), "http://127.0.0.1:7890")
+        self.assertFalse(seen[0].get("trust_env"))
+
+    def test_problem_surfaces_real_detail_without_secrets(self):
+        note = bridge.problem(
+            "Model call failed (openai-compatible:claude-opus-5-5): "
+            "ConnectTimeout: timed out via http://user:pass@127.0.0.1:7890 Bearer sk-secret",
+            "openai-compatible",
+        )
+        self.assertIn("ConnectTimeout", note)
+        self.assertIn("127.0.0.1:7890", note)
+        self.assertNotIn("user:pass", note)
+        self.assertNotIn("sk-secret", note)
+        self.assertNotIn("claude-opus-5-5", note)
+        # Friendly status mapping is preserved.
+        self.assertIn("401", bridge.problem("HTTP 401 from gateway", "openai-compatible"))
+        self.assertIn("429", bridge.problem("HTTP 429 from gateway", "openai-compatible"))
+
     def cli(self, **reply):
         result = SimpleNamespace(returncode=0 if reply.get("ok") else 3, stdout=json.dumps(reply).encode())
         return patch.object(bridge.sp, "run", return_value=result)

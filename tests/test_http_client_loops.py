@@ -447,3 +447,53 @@ def test_cli_drains_voice_request_before_closing_the_http_pool(monkeypatch, tmp_
     assert asyncio.run(cli._run_async(args, cfg)) == 2
     assert entered.is_set()
     assert mock.is_closed
+
+
+def test_normalize_proxy_value_variants():
+    normalize = _http._normalize_proxy_value
+    # Windows composite registry string picks the https entry.
+    assert normalize("http=127.0.0.1:7890;https=127.0.0.1:7891") == "http://127.0.0.1:7891"
+    assert normalize("http=127.0.0.1:7890;ftp=127.0.0.1:21") == "http://127.0.0.1:7890"
+    # Bare host:port gets an http scheme; full URLs pass through.
+    assert normalize("127.0.0.1:7890") == "http://127.0.0.1:7890"
+    assert normalize("http://user:pass@127.0.0.1:7890") == "http://user:pass@127.0.0.1:7890"
+    # Socks-only and invalid values are rejected (no socksio packaged).
+    assert normalize("socks5://127.0.0.1:1080") is None
+    assert normalize("socks=127.0.0.1:1080") is None
+    assert normalize("127.0.0.1:99999") is None
+    assert normalize("127.0.0.1:notaport") is None
+    assert normalize("") is None
+    assert normalize(None) is None
+
+
+def test_system_proxy_preferred_over_broken_env_proxy(monkeypatch):
+    real = httpx.AsyncClient
+    attempts = []
+
+    def make(**kwargs):
+        attempts.append(dict(kwargs))
+        if kwargs.get("trust_env"):
+            raise httpx.InvalidURL("Invalid port ':1' in proxy URL")
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"ok": True}))
+        kwargs.pop("proxy", None)  # MockTransport replaces the proxy transport
+        return real(transport=transport, **kwargs)
+
+    monkeypatch.setattr(_http, "_system_proxies", lambda: {"https": "127.0.0.1:7890"})
+    monkeypatch.setattr(httpx, "AsyncClient", make)
+
+    async def check():
+        target = "https://model.invalid"
+        try:
+            pooled = client(target)
+            response = await pooled.post(target)
+            assert response.status_code == 200
+            # System proxy first, explicit proxy= with trust_env off; the
+            # broken environment proxy is never tried.
+            assert len(attempts) == 1
+            assert attempts[0].get("proxy") == "http://127.0.0.1:7890"
+            assert attempts[0].get("trust_env") is False
+            assert pooled.trust_env
+        finally:
+            await aclose_all()
+
+    asyncio.run(check())

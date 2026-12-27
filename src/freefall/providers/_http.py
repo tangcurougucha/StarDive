@@ -6,10 +6,12 @@ import asyncio
 import json
 import re
 import ssl as _ssl
+import sys
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal
+from urllib.parse import urlsplit
 from urllib.request import getproxies
 
 import anyio
@@ -139,7 +141,80 @@ def _proxy_fingerprint() -> int:
     # HTTPX snapshots these settings at construction, including OS proxies on
     # macOS. Keep a process-local change detector, never the proxy credentials.
     proxies = getproxies()
-    return hash(tuple(proxies.get(k) for k in ("http", "https", "all", "no")))
+    return hash(
+        tuple(proxies.get(k) for k in ("http", "https", "all", "no"))
+        + (_system_proxy_url("https"), _system_proxy_url("http"))
+    )
+
+
+def _normalize_proxy_value(raw: object) -> str | None:
+    """Normalize one OS proxy value to an http(s) proxy URL, or None.
+
+    Windows registry values can be composite ("http=127.0.0.1:7890;
+    https=127.0.0.1:7891"), bare host:port, or a full URL. Socks-only and
+    otherwise invalid values are rejected: the packaged runtime has no
+    socksio, and handing a composite string to httpx raises InvalidURL
+    before any request is sent.
+    """
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip()
+    if not value:
+        return None
+    if ";" in value or re.match(r"(?i)(https?|socks\d?|ftp)=", value):
+        entries = {}
+        for part in value.split(";"):
+            name, sep, entry = part.partition("=")
+            if sep and entry.strip():
+                entries[name.strip().lower()] = entry.strip()
+        for name in ("https", "http", "all"):
+            if name in entries:
+                return _normalize_proxy_value(entries[name])
+        return None
+    if "://" not in value:
+        value = "http://" + value
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return None
+    if port is not None and not 1 <= port <= 65535:
+        return None
+    if parts.path not in ("", "/") or parts.query or parts.fragment:
+        return None
+    return value
+
+
+def _system_proxies() -> dict:
+    """OS-level proxy settings, bypassing broken environment variables.
+
+    On Windows, httpx trust_env reads only environment variables, never the
+    registry system proxy that Clash-style tools set; getproxies() also
+    prefers the environment. Read the registry directly there. On macOS
+    getproxies() already returns the system configuration. Elsewhere the
+    environment is the only source and trust_env handles it.
+    """
+    try:
+        if sys.platform == "win32":
+            from urllib.request import getproxies_registry
+
+            return getproxies_registry() or {}
+        if sys.platform == "darwin":
+            return getproxies() or {}
+    except Exception:
+        return {}
+    return {}
+
+
+def _system_proxy_url(scheme: str = "https") -> str | None:
+    proxies = _system_proxies()
+    for name in (scheme, "https", "http", "all"):
+        url = _normalize_proxy_value(proxies.get(name))
+        if url:
+            return url
+    return None
 
 
 _closing: set[asyncio.Task[None]] = set()
@@ -182,35 +257,46 @@ class _PooledClient:
 
     def __init__(self, base_url: str):
         self.trust_env = not _is_loopback(httpx.URL(base_url).host)
+        self.scheme = httpx.URL(base_url).scheme or "https"
         self.timeout = timeout_for(base_url)
         self._pool: _Pool | None = None
 
     def _make_client(self) -> tuple[httpx.AsyncClient, int | None]:
         route = _proxy_fingerprint() if self.trust_env else None
-        try:
-            http = httpx.AsyncClient(
-                timeout=self.timeout, headers={"user-agent": USER_AGENT}, trust_env=self.trust_env
-            )
-            return http, route
-        except _CLIENT_CONFIG_ERRORS as exc:
-            if not self.trust_env:
-                raise ProviderError(
-                    f"Invalid HTTP client configuration ({_client_config_error_detail(exc)})"
-                ) from None
-            # Environment proxy is broken: fall back to a direct client and
-            # stop retrying the bad proxy on every later request.
+        headers = {"user-agent": USER_AGENT}
+        errors: list[str] = []
+        if self.trust_env:
+            # Prefer the OS system proxy: on Windows the environment proxy
+            # variables can be broken while the registry proxy (Clash etc.)
+            # is the working route to overseas gateways. Direct fallback
+            # would bypass that working proxy, so it comes last.
+            system_proxy = _system_proxy_url(self.scheme)
+            if system_proxy:
+                try:
+                    http = httpx.AsyncClient(
+                        timeout=self.timeout, headers=headers, trust_env=False, proxy=system_proxy
+                    )
+                    return http, route
+                except _CLIENT_CONFIG_ERRORS as exc:
+                    errors.append(f"system proxy: {_client_config_error_detail(exc)}")
             try:
-                http = httpx.AsyncClient(
-                    timeout=self.timeout, headers={"user-agent": USER_AGENT}, trust_env=False
-                )
-            except _CLIENT_CONFIG_ERRORS as direct_exc:
-                raise ProviderError(
-                    "Invalid HTTP client configuration "
-                    f"(proxy: {_client_config_error_detail(exc)}; "
-                    f"direct: {_client_config_error_detail(direct_exc)})"
-                ) from None
+                http = httpx.AsyncClient(timeout=self.timeout, headers=headers, trust_env=True)
+                return http, route
+            except _CLIENT_CONFIG_ERRORS as exc:
+                errors.append(f"env proxy: {_client_config_error_detail(exc)}")
+        try:
+            http = httpx.AsyncClient(timeout=self.timeout, headers=headers, trust_env=False)
+        except _CLIENT_CONFIG_ERRORS as direct_exc:
+            errors.append(f"direct: {_client_config_error_detail(direct_exc)}")
+            raise ProviderError(
+                "Invalid HTTP client configuration (" + "; ".join(errors) + ")"
+            ) from None
+        if errors:
+            # Every proxy route was broken: stay direct and stop retrying
+            # the bad proxy configuration on every later request.
             self.trust_env = False
             return http, None
+        return http, route
 
     @asynccontextmanager
     async def _borrow(self) -> AsyncIterator[httpx.AsyncClient]:

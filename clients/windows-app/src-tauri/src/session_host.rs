@@ -2729,10 +2729,15 @@ fn friendly_problem(message: &str, provider: &str) -> String {
     if trimmed.contains("402") || trimmed.contains("积分") {
         return "请检查账号积分或余额。".into();
     }
-    if !trimmed.is_empty() && trimmed.chars().count() <= 160 {
+    if trimmed.is_empty() {
+        "模型请求未完成，请检查网络和服务状态。".into()
+    } else if trimmed.chars().count() <= 320 {
         trimmed.to_string()
     } else {
-        "模型请求未完成，请检查网络和服务状态。".into()
+        // Keep the real failure detail visible instead of collapsing a long
+        // error into a generic network message.
+        let truncated: String = trimmed.chars().take(320).collect();
+        format!("{truncated}…")
     }
 }
 
