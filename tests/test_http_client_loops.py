@@ -360,7 +360,9 @@ def test_last_cancelled_stream_does_not_interrupt_retired_pool_cleanup(monkeypat
 
 def test_invalid_proxy_does_not_expose_its_value(monkeypatch):
     def invalid(**kwargs):
-        raise ValueError("Unexpected proxy scheme for private-proxy.invalid")
+        raise ValueError(
+            "Unexpected proxy scheme for https://user:proxy-secret@private-proxy.invalid:7890"
+        )
 
     async def check():
         target = "https://model.invalid"
@@ -368,7 +370,43 @@ def test_invalid_proxy_does_not_expose_its_value(monkeypatch):
         try:
             with pytest.raises(ProviderError, match="Invalid HTTP client configuration") as failure:
                 await client(target).post(target)
-            assert "private-proxy" not in str(failure.value)
+            # Real exception text is surfaced, but proxy credentials are not.
+            assert "ValueError" in str(failure.value)
+            assert "Unexpected proxy scheme" in str(failure.value)
+            assert "proxy-secret" not in str(failure.value)
+            assert "user:" not in str(failure.value)
+        finally:
+            await aclose_all()
+
+    asyncio.run(check())
+
+
+def test_broken_env_proxy_falls_back_to_direct_client(monkeypatch):
+    real = httpx.AsyncClient
+    attempts = []
+
+    def make(**kwargs):
+        attempts.append(kwargs.get("trust_env"))
+        if kwargs.get("trust_env"):
+            raise httpx.InvalidURL("Invalid port ':1' in proxy URL")
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"ok": True}))
+        return real(transport=transport, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", make)
+
+    async def check():
+        target = "https://model.invalid"
+        try:
+            pooled = client(target)
+            assert pooled.trust_env
+            response = await pooled.post(target)
+            assert response.status_code == 200
+            # Fell back once, then stopped retrying the broken proxy.
+            assert attempts == [True, False]
+            assert not pooled.trust_env
+            response = await pooled.post(target)
+            assert response.status_code == 200
+            assert attempts == [True, False]
         finally:
             await aclose_all()
 

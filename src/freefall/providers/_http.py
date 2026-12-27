@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import ssl as _ssl
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -157,6 +158,25 @@ def _retire(http: httpx.AsyncClient) -> None:
     task.add_done_callback(_closing.discard)
 
 
+def _client_config_error_detail(exc: Exception) -> str:
+    """Real exception text for the UI, with credentials stripped.
+
+    Proxy URL userinfo and bearer-style tokens must never reach an error
+    message; the proxy host itself is kept so a broken proxy configuration
+    stays diagnosable instead of collapsing into a generic failure.
+    """
+    detail = f"{type(exc).__name__}: {exc}"
+    detail = re.sub(r"(?i)(bearer\s+)[!-~]+", r"\1***", detail)
+    detail = re.sub(r"(://)[^/@\s]+@", r"\1***@", detail)
+    return redact_provider_text(detail).strip()
+
+
+# A broken environment proxy (composite proxy string, socks proxy without
+# socksio in the packaged runtime, ...) fails at client construction, before
+# any request is sent. httpx.InvalidURL is not an HTTPError subclass.
+_CLIENT_CONFIG_ERRORS = (ValueError, httpx.InvalidURL, ImportError)
+
+
 class _PooledClient:
     """Share a client until the proxy settings change. Let existing requests finish on the old client."""
 
@@ -165,17 +185,39 @@ class _PooledClient:
         self.timeout = timeout_for(base_url)
         self._pool: _Pool | None = None
 
+    def _make_client(self) -> tuple[httpx.AsyncClient, int | None]:
+        route = _proxy_fingerprint() if self.trust_env else None
+        try:
+            http = httpx.AsyncClient(
+                timeout=self.timeout, headers={"user-agent": USER_AGENT}, trust_env=self.trust_env
+            )
+            return http, route
+        except _CLIENT_CONFIG_ERRORS as exc:
+            if not self.trust_env:
+                raise ProviderError(
+                    f"Invalid HTTP client configuration ({_client_config_error_detail(exc)})"
+                ) from None
+            # Environment proxy is broken: fall back to a direct client and
+            # stop retrying the bad proxy on every later request.
+            try:
+                http = httpx.AsyncClient(
+                    timeout=self.timeout, headers={"user-agent": USER_AGENT}, trust_env=False
+                )
+            except _CLIENT_CONFIG_ERRORS as direct_exc:
+                raise ProviderError(
+                    "Invalid HTTP client configuration "
+                    f"(proxy: {_client_config_error_detail(exc)}; "
+                    f"direct: {_client_config_error_detail(direct_exc)})"
+                ) from None
+            self.trust_env = False
+            return http, None
+
     @asynccontextmanager
     async def _borrow(self) -> AsyncIterator[httpx.AsyncClient]:
         route = _proxy_fingerprint() if self.trust_env else None
         old = self._pool
         if old is None or old.route != route or old.http.is_closed:
-            try:
-                http = httpx.AsyncClient(
-                    timeout=self.timeout, headers={"user-agent": USER_AGENT}, trust_env=self.trust_env
-                )
-            except (ValueError, httpx.InvalidURL):
-                raise ProviderError("Invalid HTTP client configuration") from None
+            http, route = self._make_client()
             self._pool = pool = _Pool(http, route)
         else:
             pool = old

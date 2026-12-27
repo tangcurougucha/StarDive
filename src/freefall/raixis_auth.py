@@ -738,13 +738,32 @@ def _http_client(
     timeout: float = HTTP_TIMEOUT_S,
 ) -> httpx.Client:
     host = urlsplit(base_url).hostname
-    return httpx.Client(
-        timeout=timeout,
-        follow_redirects=False,
-        trust_env=not _is_loopback(host),
-        transport=transport,
-        headers={**client_headers(), "accept": "application/json"},
-    )
+    trust_env = not _is_loopback(host)
+    try:
+        return httpx.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=trust_env,
+            transport=transport,
+            headers={**client_headers(), "accept": "application/json"},
+        )
+    except (ValueError, httpx.InvalidURL, ImportError) as exc:
+        if not trust_env:
+            detail = re.sub(r"(://)[^/@\s]+@", r"\1***@", f"{type(exc).__name__}: {exc}")
+            raise RaixisAuthError(f"Invalid HTTP client configuration ({detail})") from None
+        # Broken environment proxy (composite proxy string, socks proxy
+        # without socksio, ...): retry direct instead of failing login.
+        try:
+            return httpx.Client(
+                timeout=timeout,
+                follow_redirects=False,
+                trust_env=False,
+                transport=transport,
+                headers={**client_headers(), "accept": "application/json"},
+            )
+        except (ValueError, httpx.InvalidURL, ImportError) as direct_exc:
+            detail = re.sub(r"(://)[^/@\s]+@", r"\1***@", f"{type(direct_exc).__name__}: {direct_exc}")
+            raise RaixisAuthError(f"Invalid HTTP client configuration ({detail})") from None
 
 
 def _extract_error_detail(body: Any) -> str:
