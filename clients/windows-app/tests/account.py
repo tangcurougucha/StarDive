@@ -338,7 +338,7 @@ class AccountTests(unittest.TestCase):
             client.__exit__ = Mock(return_value=False)
 
             def get(url, headers=None):
-                seen.append((url, headers, kwargs.get("trust_env")))
+                seen.append((url, headers, kwargs.get("trust_env"), kwargs.get("proxy")))
                 if "generativelanguage" in url:
                     return SimpleNamespace(
                         status_code=200, json=lambda: {"models": [{"name": "models/gemini-2.5-pro"}]}
@@ -369,7 +369,9 @@ class AccountTests(unittest.TestCase):
         self.assertEqual(seen[0][0], "https://proxy.example.test/v1/models")
         self.assertEqual(seen[0][1]["x-api-key"], "sk-ant-sample")
         self.assertEqual(seen[0][1]["anthropic-version"], "2023-06-01")
-        self.assertTrue(seen[0][2])
+        # Never trust_env (NO_PROXY IPv6 entries crash httpx construction);
+        # the proxy, when any, is passed explicitly.
+        self.assertFalse(seen[0][2])
         self.assertEqual(seen[1][0], "https://generativelanguage.googleapis.com/v1beta/models")
         self.assertEqual(seen[1][1]["x-goog-api-key"], "g-sample")
         self.assertEqual(seen[2][0], "http://127.0.0.1:8000/v1/models")

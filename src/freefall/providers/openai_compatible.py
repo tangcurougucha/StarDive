@@ -12,6 +12,7 @@ from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
+from .openai_responses import inputs as _responses_inputs
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -19,6 +20,27 @@ OLLAMA_PORT = 11434
 # reads `think`. Ollama ignores fields it does not know, so both are sent and
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
+
+
+# Gateways that only speak the OpenAI Responses protocol reject
+# /chat/completions with an HTTP 400 naming /v1/responses. Remember those
+# base URLs for the process lifetime so later turns go straight there.
+_RESPONSES_ONLY_BASES: set[str] = set()
+
+
+def _responses_url(base_url: str) -> str:
+    parts = urlsplit(base_url)
+    path = parts.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")]
+    if not path.endswith("/responses"):
+        path += "/responses"
+    return parts._replace(path=path).geturl()
+
+
+def _wants_responses(base_url: str) -> bool:
+    path = urlsplit(base_url).path.rstrip("/")
+    return path.endswith("/responses") or base_url in _RESPONSES_ONLY_BASES
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -110,6 +132,59 @@ class OpenAICompatibleProvider:
             p["reasoning_effort"] = self.reasoning_effort
         return p
 
+    def responses_payload(self, messages, images, tools, max_tokens: int) -> dict:
+        from dataclasses import asdict
+
+        p = {
+            "model": self.model,
+            "input": _responses_inputs(messages, images),
+            "stream": True,
+            "store": False,
+            "max_output_tokens": max_tokens,
+            "temperature": 0.2,
+        }
+        if tools:
+            p["tools"] = [{"type": "function", **asdict(t)} for t in tools]
+        if self.reasoning_effort and not self.think_off:
+            p["reasoning"] = {"effort": self.reasoning_effort}
+        return p
+
+    async def _stream_responses(self, messages, images, tools, max_tokens):
+        received = False
+        async for ev in sse_json(
+            _responses_url(self.base_url),
+            headers=self.headers(),
+            payload=self.responses_payload(messages, images, tools, max_tokens),
+            timing=self.timing,
+            base_url=self.base_url,
+            model_spec=self.name,
+            read_responses_tail=True,
+        ):
+            kind = ev.get("type")
+            if kind == "response.output_text.delta":
+                delta = ev.get("delta")
+                if isinstance(delta, str) and delta:
+                    received = True
+                    self.timing.mark_token()
+                    yield delta
+            elif kind == "response.completed":
+                done = ev.get("response")
+                usage = done.get("usage") if isinstance(done, dict) else None
+                if isinstance(usage, dict):
+                    self.timing.input_tokens = usage.get("input_tokens")
+                    self.timing.output_tokens = usage.get("output_tokens")
+                if isinstance(done, dict) and done.get("status") == "incomplete":
+                    self.timing.truncated = True
+            elif kind in ("error", "response.failed", "response.incomplete"):
+                resp = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+                err = ev.get("error") or resp.get("error") or {}
+                msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                raise ProviderError.from_stream(
+                    f"{self.vendor} Responses error: {redact_provider_text(str(msg))[:200]}",
+                    err.get("code") if isinstance(err, dict) else None,
+                    received=received,
+                )
+
     async def stream(
         self,
         messages: list[Message],
@@ -121,8 +196,32 @@ class OpenAICompatibleProvider:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
         desktop_deepseek = self.vendor == "deepseek" and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
-        truncated = False
         self.timing = StreamTiming()
+        if _wants_responses(self.base_url):
+            async for text in self._stream_responses(messages, images, tools, max_tokens):
+                yield text
+            self.timing.mark_done()
+            return
+        received = False
+        try:
+            async for text in self._stream_chat(messages, images, max_tokens, desktop_deepseek):
+                received = True
+                yield text
+        except ProviderError as exc:
+            # Responses-only gateway: it names /responses in the refusal.
+            # Retry once on that protocol and remember for later turns.
+            if received or exc.status not in (400, 404) or "responses" not in str(exc).lower():
+                raise
+            _RESPONSES_ONLY_BASES.add(self.base_url)
+            self.timing = StreamTiming()
+            async for text in self._stream_responses(messages, images, tools, max_tokens):
+                yield text
+            self.timing.mark_done()
+            return
+        self.timing.mark_done()
+
+    async def _stream_chat(self, messages, images, max_tokens, desktop_deepseek):
+        truncated = False
         received = False
         async for ev in sse_json(
             _chat_completions_url(self.base_url),
@@ -160,7 +259,6 @@ class OpenAICompatibleProvider:
                 self.timing.input_tokens = usage.get("prompt_tokens")
                 self.timing.output_tokens = usage.get("completion_tokens")
         self.timing.truncated = truncated
-        self.timing.mark_done()
 
 
 def _deepseek_error(response) -> ProviderError:

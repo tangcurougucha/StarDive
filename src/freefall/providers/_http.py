@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import ssl as _ssl
 import sys
@@ -217,6 +218,22 @@ def _system_proxy_url(scheme: str = "https") -> str | None:
     return None
 
 
+def _env_proxy_url(scheme: str = "https") -> str | None:
+    """Environment proxy, parsed by us instead of httpx trust_env.
+
+    httpx trust_env also parses NO_PROXY, and a NO_PROXY containing an
+    IPv6 loopback entry ("::1" / "[::1]") makes client construction
+    raise InvalidURL ("Invalid port: ':1]'") before any request. Reading
+    only the proxy variables ourselves avoids that crash class entirely;
+    loopback targets already bypass proxies via _is_loopback.
+    """
+    for name in (f"{scheme}_proxy", f"{scheme.upper()}_PROXY", "all_proxy", "ALL_PROXY"):
+        url = _normalize_proxy_value(os.environ.get(name))
+        if url:
+            return url
+    return None
+
+
 _closing: set[asyncio.Task[None]] = set()
 _READ_CANCELLED = "stardive.read_cancelled"
 
@@ -279,11 +296,15 @@ class _PooledClient:
                     return http, route
                 except _CLIENT_CONFIG_ERRORS as exc:
                     errors.append(f"system proxy: {_client_config_error_detail(exc)}")
-            try:
-                http = httpx.AsyncClient(timeout=self.timeout, headers=headers, trust_env=True)
-                return http, route
-            except _CLIENT_CONFIG_ERRORS as exc:
-                errors.append(f"env proxy: {_client_config_error_detail(exc)}")
+            env_proxy = _env_proxy_url(self.scheme)
+            if env_proxy:
+                try:
+                    http = httpx.AsyncClient(
+                        timeout=self.timeout, headers=headers, trust_env=False, proxy=env_proxy
+                    )
+                    return http, route
+                except _CLIENT_CONFIG_ERRORS as exc:
+                    errors.append(f"env proxy: {_client_config_error_detail(exc)}")
         try:
             http = httpx.AsyncClient(timeout=self.timeout, headers=headers, trust_env=False)
         except _CLIENT_CONFIG_ERRORS as direct_exc:

@@ -634,6 +634,17 @@ def _system_proxy_url(scheme="https"):
     return None
 
 
+def _env_proxy_url(scheme="https"):
+    """Environment proxy parsed by us, never httpx trust_env: trust_env also
+    parses NO_PROXY, and an IPv6 loopback entry ("::1" / "[::1]") there
+    makes httpx client construction raise InvalidURL before any request."""
+    for name in (f"{scheme}_proxy", f"{scheme.upper()}_PROXY", "all_proxy", "ALL_PROXY"):
+        url = _normalize_proxy_value(os.environ.get(name))
+        if url:
+            return url
+    return None
+
+
 def _catalog_error_detail(exc, key):
     """Real exception text for the UI, with secrets stripped.
 
@@ -708,10 +719,13 @@ def check_catalog(provider, key, *, model=None, base_url=None):
             # escape check_catalog as a generic local-operation failure.
             resp = None
             attempts = []
-            system_proxy = _system_proxy_url(urlsplit(catalog_url).scheme or "https")
+            scheme = urlsplit(catalog_url).scheme or "https"
+            system_proxy = _system_proxy_url(scheme)
             if system_proxy:
                 attempts.append(dict(trust_env=False, proxy=system_proxy))
-            attempts.append(dict(trust_env=True))
+            env_proxy = _env_proxy_url(scheme)
+            if env_proxy:
+                attempts.append(dict(trust_env=False, proxy=env_proxy))
             attempts.append(dict(trust_env=False))
             for index, kwargs in enumerate(attempts):
                 try:

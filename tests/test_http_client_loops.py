@@ -259,6 +259,8 @@ def test_loopback_forms_that_skip_the_proxy():
 
 def test_proxy_exclusions_rotate_only_remote_clients_and_close_retired_pools(monkeypatch):
     # Mock OS proxy changes without relying on the host platform.
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
     settings = {}
     clients = []
     real = httpx.AsyncClient
@@ -385,9 +387,11 @@ def test_broken_env_proxy_falls_back_to_direct_client(monkeypatch):
     real = httpx.AsyncClient
     attempts = []
 
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7897")
+
     def make(**kwargs):
-        attempts.append(kwargs.get("trust_env"))
-        if kwargs.get("trust_env"):
+        attempts.append(bool(kwargs.get("proxy")))
+        if kwargs.get("proxy"):
             raise httpx.InvalidURL("Invalid port ':1' in proxy URL")
         transport = httpx.MockTransport(lambda _: httpx.Response(200, json={"ok": True}))
         return real(transport=transport, **kwargs)
